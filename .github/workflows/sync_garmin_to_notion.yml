@@ -2,20 +2,25 @@ name: Sync Garmin to Notion
 
 on:
   schedule:
-    - cron: '0 1 * * *' # Daily
+    - cron: '17 3 * * *' # Daily, 04:17 CET / 05:17 CEST
   workflow_dispatch:
     inputs:
       GARMIN_ACTIVITIES_FETCH_LIMIT:
         type: number
         default: 10
+
+permissions:
+  contents: read
+  actions: write # keepalive: re-enable workflow so GitHub does not disable it after 60 days
+
 env:
-  TZ: 'America/Toronto'
+  TZ: 'Europe/Berlin'
 
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -23,18 +28,54 @@ jobs:
       - name: Install dependencies
         run: uv sync
 
-      - name: Run script
+      # Garmin rotates the DI refresh token. Passing the token as a file path
+      # (instead of inline JSON) makes garminconnect write every refreshed
+      # token back to this file, so the four scripts below chain correctly.
+      - name: Write Garmin token to file
         env:
           GARMIN_AUTH_TOKEN: ${{ secrets.GARMIN_AUTH_TOKEN }}
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/garmin"
+          printf '%s' "$GARMIN_AUTH_TOKEN" > "$RUNNER_TEMP/garmin/garmin_tokens.json"
+          sha256sum "$RUNNER_TEMP/garmin/garmin_tokens.json" | cut -d' ' -f1 > "$RUNNER_TEMP/garmin/initial.sha"
+
+      - name: Run script
+        env:
+          GARMIN_AUTH_TOKEN: ${{ runner.temp }}/garmin/garmin_tokens.json
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           NOTION_DB_ID: ${{ secrets.NOTION_DB_ID }}
           NOTION_PR_DB_ID: ${{ secrets.NOTION_PR_DB_ID }}
           NOTION_STEPS_DB_ID: ${{ secrets.NOTION_STEPS_DB_ID }}
           NOTION_SLEEP_DB_ID: ${{ secrets.NOTION_SLEEP_DB_ID }}
           GARMIN_ACTIVITIES_FETCH_LIMIT: ${{ inputs.GARMIN_ACTIVITIES_FETCH_LIMIT || '10' }}
-          TZ: 'America/Toronto'
         run: |
           uv run python -m src.workflows.garmin-activities
           uv run python -m src.workflows.personal-records
           uv run python -m src.workflows.daily-steps
           uv run python -m src.workflows.sleep-data
+
+      # Persist the refreshed token for the next run. Requires a fine-grained
+      # PAT for this repo with "Secrets: Read and write" stored as GH_PAT.
+      - name: Save refreshed Garmin token
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          f="$RUNNER_TEMP/garmin/garmin_tokens.json"
+          [ -s "$f" ] || { echo "No token file"; exit 0; }
+          if [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$(cat "$RUNNER_TEMP/garmin/initial.sha")" ]; then
+            echo "Token unchanged."; exit 0
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::Token was refreshed but GH_PAT is not set; next run will likely fail with 401."
+            exit 0
+          fi
+          gh secret set GARMIN_AUTH_TOKEN --repo "$GITHUB_REPOSITORY" < "$f"
+          echo "GARMIN_AUTH_TOKEN updated."
+
+      - name: Keepalive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/sync_garmin_to_notion.yml/enable" || true
