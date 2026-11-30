@@ -4,6 +4,7 @@ import pytz
 from dotenv import load_dotenv
 from garminconnect import Garmin as GarminClient
 from notion_client import Client as NotionClient
+from notion_client.errors import APIResponseError
 
 from src.helpers import get_garmin_client, get_notion_client
 
@@ -134,7 +135,20 @@ def activity_exists(
     lookup_min_date = activity_date - timedelta(minutes=5)
     lookup_max_date = activity_date + timedelta(minutes=5)
 
-    query = notion_client.databases.query(
+    try:
+        query = _query_activity(notion_client, database_id, lookup_min_date, lookup_max_date, lookup_type, activity_name)
+    except APIResponseError as e:
+        # Activity type not yet a select option in Notion -> activity cannot exist yet.
+        # The option is created automatically when the page is created.
+        if "select option" in str(e) and "not found" in str(e):
+            return None
+        raise
+    results = query['results']
+    return results[0] if results else None
+
+
+def _query_activity(notion_client, database_id, lookup_min_date, lookup_max_date, lookup_type, activity_name):
+    return notion_client.databases.query(
         database_id=database_id,
         filter={
             "and": [
@@ -146,8 +160,6 @@ def activity_exists(
             ]
         }
     )
-    results = query['results']
-    return results[0] if results else None
 
 
 def activity_needs_update(existing_activity: dict, new_activity: dict) -> bool:
